@@ -1,0 +1,99 @@
+# EBS R12 join traps and conventions. Served by ebs_get_hints.
+# Each topic: summary + rules (short, actionable). Add your own topics freely.
+
+moac:
+  summary: Multi-Org Access Control -- _ALL tables vs org-striped views/synonyms.
+  rules:
+    - "Tables ending _ALL (PO_HEADERS_ALL, AP_INVOICES_ALL, OE_ORDER_HEADERS_ALL, RA_CUSTOMER_TRX_ALL) hold every operating unit. Always filter ORG_ID explicitly."
+    - "The same names without _ALL (PO_HEADERS, AP_INVOICES) are VPD-secured synonyms: they return NOTHING unless the MO context is set. Pass org_id to ebs_run_query, or query the _ALL table instead (preferred)."
+    - "Operating units: HR_OPERATING_UNITS (organization_id = ORG_ID, name, set_of_books_id / ledger)."
+    - "Inventory orgs are different from operating units: MTL_PARAMETERS.ORGANIZATION_ID, ORG_ORGANIZATION_DEFINITIONS maps inventory org -> operating_unit."
+
+translation:
+  summary: _TL tables and _VL views.
+  rules:
+    - "_TL tables have one row per installed language. Always add LANGUAGE = USERENV('LANG') or the join multiplies rows."
+    - "_VL views (FND_RESPONSIBILITY_VL, FND_CONCURRENT_PROGRAMS_VL, MTL_SYSTEM_ITEMS_VL ...) already filter to the session language -- prefer them."
+    - "This server sets NLS_LANGUAGE=AMERICAN, so USERENV('LANG') = 'US'."
+
+date_effective:
+  summary: Date-tracked HR tables (_F) and effective-dated setups.
+  rules:
+    - "PER_ALL_PEOPLE_F, PER_ALL_ASSIGNMENTS_F, PAY_* _F tables: add TRUNC(SYSDATE) BETWEEN effective_start_date AND effective_end_date (or the as-of date). Missing it returns every historical row."
+    - "For assignments also filter primary_flag = 'Y' and assignment_type IN ('E','C')."
+    - "Many setups use start_date_active / end_date_active or start_date / end_date with NVL(end_date, SYSDATE+1)."
+
+lookups:
+  summary: Resolving codes to meanings.
+  rules:
+    - "FND_LOOKUP_VALUES has LANGUAGE, SECURITY_GROUP_ID and VIEW_APPLICATION_ID -- use FND_LOOKUP_VALUES_VL or FND_LOOKUPS / PO_LOOKUP_CODES / AR_LOOKUPS to avoid duplicates."
+    - "Workflow lookups: WF_LOOKUPS. Value sets: FND_FLEX_VALUES_VL joined to FND_FLEX_VALUE_SETS by flex_value_set_id."
+
+flexfields:
+  summary: ATTRIBUTEn / SEGMENTn columns.
+  rules:
+    - "Use ebs_describe_flexfields to map ATTRIBUTEn to a business prompt instead of guessing."
+    - "DFF context is in ATTRIBUTE_CATEGORY (or CONTEXT). Global segments apply to all contexts."
+    - "Accounting flexfield: GL_CODE_COMBINATIONS (segment1..30), concatenated value via GL_CODE_COMBINATIONS_KFV.CONCATENATED_SEGMENTS. Segment meaning via FND_ID_FLEX_SEGMENTS_VL (id_flex_code='GL#', id_flex_num = chart_of_accounts_id)."
+    - "Item key flexfield: MTL_SYSTEM_ITEMS_B.SEGMENT1..20, display value MTL_SYSTEM_ITEMS_KFV.CONCATENATED_SEGMENTS."
+
+items:
+  summary: Item master and organizations.
+  rules:
+    - "MTL_SYSTEM_ITEMS_B is keyed by (INVENTORY_ITEM_ID, ORGANIZATION_ID). The same item appears once per org -- filter organization_id or you multiply rows. Master org = MTL_PARAMETERS.MASTER_ORGANIZATION_ID."
+    - "Descriptions: MTL_SYSTEM_ITEMS_TL (language) or MTL_SYSTEM_ITEMS_VL."
+    - "On-hand: MTL_ONHAND_QUANTITIES_DETAIL (sum primary_transaction_quantity). Reservations MTL_RESERVATIONS. Transactions MTL_MATERIAL_TRANSACTIONS."
+
+purchasing:
+  summary: Requisitions, POs, receipts.
+  rules:
+    - "Requisitions: PO_REQUISITION_HEADERS_ALL -> PO_REQUISITION_LINES_ALL -> PO_REQ_DISTRIBUTIONS_ALL. Number = SEGMENT1. Status = AUTHORIZATION_STATUS."
+    - "POs: PO_HEADERS_ALL -> PO_LINES_ALL -> PO_LINE_LOCATIONS_ALL (shipments) -> PO_DISTRIBUTIONS_ALL. Number = SEGMENT1 (unique per ORG_ID only). Blanket releases: PO_RELEASES_ALL."
+    - "Req -> PO link: PO_REQ_DISTRIBUTIONS_ALL.distribution_id = PO_DISTRIBUTIONS_ALL.req_distribution_id."
+    - "Receipts: RCV_SHIPMENT_HEADERS / RCV_SHIPMENT_LINES / RCV_TRANSACTIONS (po_header_id, po_line_location_id)."
+    - "Suppliers (R12): AP_SUPPLIERS, AP_SUPPLIER_SITES_ALL (org-striped), AP_SUPPLIER_CONTACTS. Party in HZ_PARTIES via AP_SUPPLIERS.party_id."
+    - "Approval history: PO_ACTION_HISTORY (object_type_code 'PO' / 'REQUISITION', object_id = header id)."
+    - "Buyers: PO_AGENTS.agent_id = PER_ALL_PEOPLE_F.person_id."
+
+payables:
+  summary: AP invoices and payments.
+  rules:
+    - "AP_INVOICES_ALL -> AP_INVOICE_LINES_ALL -> AP_INVOICE_DISTRIBUTIONS_ALL. Holds: AP_HOLDS_ALL (release_lookup_code IS NULL = open)."
+    - "Payments: AP_INVOICE_PAYMENTS_ALL -> AP_CHECKS_ALL. Schedules: AP_PAYMENT_SCHEDULES_ALL."
+    - "Validation status is not a column: use AP_INVOICES_PKG.GET_APPROVAL_STATUS(invoice_id, invoice_amount, payment_status_flag, invoice_type_lookup_code)."
+
+receivables_om:
+  summary: Order Management and Receivables.
+  rules:
+    - "Orders: OE_ORDER_HEADERS_ALL -> OE_ORDER_LINES_ALL. Status FLOW_STATUS_CODE. Customers (TCA): HZ_CUST_ACCOUNTS -> HZ_PARTIES; sites HZ_CUST_ACCT_SITES_ALL -> HZ_CUST_SITE_USES_ALL."
+    - "AR transactions: RA_CUSTOMER_TRX_ALL -> RA_CUSTOMER_TRX_LINES_ALL; balances AR_PAYMENT_SCHEDULES_ALL."
+
+gl:
+  summary: General Ledger.
+  rules:
+    - "Ledgers: GL_LEDGERS (R12; GL_SETS_OF_BOOKS is the 11i view). Periods GL_PERIOD_STATUSES (application_id 101 = GL, 200 = AP, 201 = PO, 222 = AR)."
+    - "Balances: GL_BALANCES -- always filter ledger_id, period_name, currency_code and actual_flag ('A','B','E'); translated rows use translated_flag."
+    - "Journals: GL_JE_BATCHES -> GL_JE_HEADERS -> GL_JE_LINES. Subledger link via XLA_AE_HEADERS/XLA_AE_LINES and GL_IMPORT_REFERENCES."
+
+concurrent:
+  summary: Concurrent requests and programs.
+  rules:
+    - "Requests: FND_CONCURRENT_REQUESTS (phase_code P/R/C/I, status_code C=Normal, E=Error, G=Warning, X=Terminated, D=Cancelled, Q=Standby, R=Normal running). Use ebs_request_status."
+    - "Programs: FND_CONCURRENT_PROGRAMS_VL. Parameters are a DFF named '$SRS$.' || concurrent_program_name in FND_DESCR_FLEX_COL_USAGE_VL ordered by column_seq_num. Use ebs_find_concurrent_program."
+    - "Submitting: ebs_prepare_action('submit_concurrent_request', ...) -- arguments are positional and must be the internal VALUES (ids, codes), not the displayed meanings, for value sets with hidden ids."
+    - "Single-OU programs (Requisition Import, Create Accounting...) need FND_REQUEST.SET_ORG_ID before SUBMIT_REQUEST; without it FND_CONCURRENT_REQUESTS.ORG_ID is null and rows of other OUs are skipped silently (Normal completion, nothing created). submit_concurrent_request sets it from org_id / default_org_id."
+    - "Requisition Import: BATCH_ID must fit a 32-bit integer (< 2,147,483,647) or the Pro*C program matches no rows. Rejected lines stay in PO_REQUISITIONS_INTERFACE_ALL with PROCESS_FLAG = 'ERROR'; reasons in PO_INTERFACE_ERRORS (request_id). Use the po_create_requisition action."
+
+workflow:
+  summary: Workflow notifications.
+  rules:
+    - "WF_NOTIFICATIONS (status OPEN/CLOSED/CANCELED, recipient_role, message_type, message_name, begin_date). Subject: WF_NOTIFICATION.GETSUBJECT(notification_id)."
+    - "Item status: WF_ITEM_ACTIVITY_STATUSES (item_type, item_key). Errors: activity_status = 'ERROR'."
+    - "Allowed responses = WF_MESSAGE_ATTRIBUTES where name = 'RESULT' (format holds the lookup type) -> WF_LOOKUPS. Use ebs_notification_detail."
+
+users:
+  summary: Users and responsibilities.
+  rules:
+    - "FND_USER (employee_id -> PER_ALL_PEOPLE_F.person_id). Responsibilities assigned: FND_USER_RESP_GROUPS (direct + indirect). Names: FND_RESPONSIBILITY_VL."
+    - "Profile values: FND_PROFILE_OPTIONS_VL + FND_PROFILE_OPTION_VALUES (level_id 10001 site, 10002 appl, 10003 resp, 10004 user)."
+    - "New responsibility like an existing one: fnd_responsibility_copy action (menu, request group, exclusions, resp-level profiles such as MO: Operating Unit, optional assign_to_user). Its workflow role FND_RESP|<app>|<key>|STANDARD appears in WF_LOCAL_ROLES."

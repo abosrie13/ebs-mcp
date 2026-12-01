@@ -1,0 +1,518 @@
+# Setup actions built on Oracle's official APIs (the same code the EBS screens
+# call, with the same validation). Nothing here writes to tables directly
+# except po_create_buyer, which uses the Buyers form's own table handler.
+#
+# Every action: values are binds, nothing commits inside the API
+# (p_commit = 'F' / p_validate = FALSE), so dry_run executes and rolls back.
+# Read ebs_get_hints('setup_...') for the order these belong in.
+
+actions:
+
+  fnd_user_create:
+    description: >
+      Create an EBS application user (FND_USER_PKG.CREATEUSER) without a
+      password: the person sets it through the EBS reset-password flow or a
+      System Administrator assigns one in Security > User > Define. Optionally
+      link an employee and assign a first responsibility with
+      fnd_user_add_responsibility afterwards.
+    rollback_safe: true
+    params:
+      user_name: {type: str, required: true}
+      description: {type: str}
+      email: {type: str}
+      employee_id: {type: int, description: "PER_ALL_PEOPLE_F.PERSON_ID to link (optional)"}
+      start_date: {type: date, required: true}
+      end_date: {type: date}
+    outputs:
+      user_id: int
+    success: {output: user_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        l_dup NUMBER;
+      BEGIN
+        SELECT COUNT(*) INTO l_dup FROM fnd_user WHERE user_name = UPPER(:user_name);
+        IF l_dup > 0 THEN
+          raise_application_error(-20001, 'User already exists');
+        END IF;
+        fnd_user_pkg.createuser(
+          x_user_name     => UPPER(:user_name),
+          x_owner         => 'CUST',
+          x_start_date    => :start_date,
+          x_end_date      => :end_date,
+          x_description   => :description,
+          x_email_address => :email,
+          x_employee_id   => :employee_id);
+        SELECT user_id INTO :user_id FROM fnd_user WHERE user_name = UPPER(:user_name);
+      END;
+
+  fnd_user_link_employee:
+    description: >
+      Link an existing EBS user to an employee (FND_USER_PKG.UPDATEUSER
+      x_employee_id). Needed before the user can be a preparer, requester,
+      buyer, approver or receiver.
+    rollback_safe: true
+    params:
+      user_name: {type: str, required: true}
+      employee_id: {type: int, required: true, description: "PER_ALL_PEOPLE_F.PERSON_ID"}
+    outputs:
+      linked_employee_id: int
+    success: {output: linked_employee_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        l_n NUMBER;
+      BEGIN
+        SELECT COUNT(*) INTO l_n FROM per_all_people_f
+         WHERE person_id = :employee_id
+           AND TRUNC(SYSDATE) BETWEEN effective_start_date AND effective_end_date;
+        IF l_n = 0 THEN
+          raise_application_error(-20001, 'No current person with that employee_id');
+        END IF;
+        fnd_user_pkg.updateuser(
+          x_user_name   => UPPER(:user_name),
+          x_owner       => 'CUST',
+          x_employee_id => :employee_id);
+        SELECT employee_id INTO :linked_employee_id FROM fnd_user WHERE user_name = UPPER(:user_name);
+      END;
+
+  hr_create_employee:
+    description: >
+      Create an employee with a default assignment (HR_EMPLOYEE_API.CREATE_EMPLOYEE).
+      Leave employee_number empty when the business group numbers automatically.
+      Jobs/positions/supervisor are set afterwards on the assignment screen.
+    rollback_safe: true
+    params:
+      business_group_id: {type: int, required: true, description: "HR: Business Group (HR_ALL_ORGANIZATION_UNITS id)"}
+      last_name: {type: str, required: true}
+      first_name: {type: str}
+      sex: {type: str, required: true, allowed: ["M", "F"]}
+      hire_date: {type: date, required: true}
+      email: {type: str}
+      employee_number: {type: str, description: "Only when the business group uses manual numbering"}
+    outputs:
+      person_id: int
+      assignment_id: int
+      new_employee_number: str
+      full_name: str
+    success: {output: person_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        l_emp_num  VARCHAR2(30) := :employee_number;
+        l_ovn1 NUMBER; l_ovn2 NUMBER; l_d1 DATE; l_d2 DATE; l_cid NUMBER;
+        l_seq NUMBER; l_anum VARCHAR2(30); l_w1 BOOLEAN; l_w2 BOOLEAN; l_w3 BOOLEAN;
+        l_pid NUMBER; l_aid NUMBER; l_full VARCHAR2(240);
+      BEGIN
+        hr_employee_api.create_employee(
+          p_validate                  => FALSE,
+          p_hire_date                 => :hire_date,
+          p_business_group_id         => :business_group_id,
+          p_last_name                 => :last_name,
+          p_first_name                => :first_name,
+          p_sex                       => :sex,
+          p_email_address             => :email,
+          p_employee_number           => l_emp_num,
+          p_person_id                 => l_pid,
+          p_assignment_id             => l_aid,
+          p_per_object_version_number => l_ovn1,
+          p_asg_object_version_number => l_ovn2,
+          p_per_effective_start_date  => l_d1,
+          p_per_effective_end_date    => l_d2,
+          p_full_name                 => l_full,
+          p_per_comment_id            => l_cid,
+          p_assignment_sequence       => l_seq,
+          p_assignment_number         => l_anum,
+          p_name_combination_warning  => l_w1,
+          p_assign_payroll_warning    => l_w2,
+          p_orig_hire_warning         => l_w3);
+        :person_id := l_pid;
+        :assignment_id := l_aid;
+        :new_employee_number := l_emp_num;
+        :full_name := l_full;
+      END;
+
+  hr_create_location:
+    description: >
+      Create an HR location (HR_LOCATION_API.CREATE_LOCATION) usable as
+      ship-to / receiving / office site, optionally tied to an inventory org.
+      Address style 'GENERIC' works for every country; use the country's own
+      style when its address fields must be filled.
+    rollback_safe: true
+    params:
+      location_code: {type: str, required: true}
+      description: {type: str}
+      effective_date: {type: date, required: true}
+      style: {type: str, default: GENERIC, description: "Address style, e.g. GENERIC, US, GB"}
+      country: {type: str, required: true, description: "Territory code, e.g. SA, EG, US"}
+      address_line_1: {type: str, required: true}
+      address_line_2: {type: str}
+      town_or_city: {type: str}
+      postal_code: {type: str}
+      telephone: {type: str}
+      inventory_organization_id: {type: int, description: "Tie the location to this inventory org (optional)"}
+      ship_to_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+      receiving_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+      bill_to_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+      office_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+    outputs:
+      location_id: int
+    success: {output: location_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        l_id NUMBER; l_ovn NUMBER;
+      BEGIN
+        hr_location_api.create_location(
+          p_validate                  => FALSE,
+          p_effective_date            => :effective_date,
+          p_location_code             => :location_code,
+          p_description               => :description,
+          p_style                     => :style,
+          p_country                   => :country,
+          p_address_line_1            => :address_line_1,
+          p_address_line_2            => :address_line_2,
+          p_town_or_city              => :town_or_city,
+          p_postal_code               => :postal_code,
+          p_telephone_number_1        => :telephone,
+          p_inventory_organization_id => :inventory_organization_id,
+          p_ship_to_site_flag         => :ship_to_site,
+          p_receiving_site_flag       => :receiving_site,
+          p_bill_to_site_flag         => :bill_to_site,
+          p_office_site_flag          => :office_site,
+          p_location_id               => l_id,
+          p_object_version_number     => l_ovn);
+        :location_id := l_id;
+      END;
+
+  po_create_buyer:
+    description: >
+      Define an employee as a buyer (PO_AGENTS_PKG.INSERT_ROW -- the table
+      handler behind Purchasing > Setup > Personnel > Buyers). Buyers are
+      global (not per operating unit).
+    rollback_safe: true
+    params:
+      person_id: {type: int, required: true, description: "Employee PER_ALL_PEOPLE_F.PERSON_ID"}
+      location_id: {type: int, description: "Default ship-to location (optional)"}
+      category_id: {type: int, description: "Default purchasing category (optional)"}
+      start_date: {type: date, required: true}
+      end_date: {type: date}
+    outputs:
+      agent_id: int
+    success: {output: agent_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        l_rowid VARCHAR2(64);
+        l_n     NUMBER;
+      BEGIN
+        SELECT COUNT(*) INTO l_n FROM per_all_people_f
+         WHERE person_id = :person_id AND current_employee_flag = 'Y'
+           AND TRUNC(SYSDATE) BETWEEN effective_start_date AND effective_end_date;
+        IF l_n = 0 THEN
+          raise_application_error(-20001, 'person_id is not a current employee');
+        END IF;
+        SELECT COUNT(*) INTO l_n FROM po_agents WHERE agent_id = :person_id;
+        IF l_n > 0 THEN
+          raise_application_error(-20002, 'This employee is already a buyer');
+        END IF;
+        po_agents_pkg.insert_row(
+          x_rowid => l_rowid, x_agent_id => :person_id,
+          x_last_update_date => SYSDATE, x_last_updated_by => fnd_global.user_id,
+          x_last_update_login => fnd_global.login_id,
+          x_creation_date => SYSDATE, x_created_by => fnd_global.user_id,
+          x_location_id => :location_id, x_category_id => :category_id,
+          x_authorization_limit => NULL,
+          x_start_date_active => :start_date, x_end_date_active => :end_date,
+          x_attribute_category => NULL, x_attribute1 => NULL, x_attribute2 => NULL,
+          x_attribute3 => NULL, x_attribute4 => NULL, x_attribute5 => NULL,
+          x_attribute6 => NULL, x_attribute7 => NULL, x_attribute8 => NULL,
+          x_attribute9 => NULL, x_attribute10 => NULL, x_attribute11 => NULL,
+          x_attribute12 => NULL, x_attribute13 => NULL, x_attribute14 => NULL,
+          x_attribute15 => NULL);
+        SELECT agent_id INTO :agent_id FROM po_agents WHERE agent_id = :person_id;
+      END;
+
+  inv_create_item:
+    description: >
+      Create an item in the item master organization from an item template
+      (EGO_ITEM_PUB.PROCESS_ITEM, transaction CREATE). Assign it to child orgs
+      with inv_assign_item_to_org. Templates: MTL_ITEM_TEMPLATES (e.g.
+      'Purchased Item', 'Expense' -- names differ per instance).
+    rollback_safe: true
+    params:
+      master_organization_id: {type: int, required: true, description: "Item master org (MTL_PARAMETERS.MASTER_ORGANIZATION_ID)"}
+      item_number: {type: str, required: true, description: "SEGMENT1 (single-segment item flexfield)"}
+      description: {type: str, required: true}
+      primary_uom_code: {type: str, required: true, description: "UOM code, e.g. Ea"}
+      template_name: {type: str, required: true}
+      list_price: {type: float}
+    outputs:
+      inventory_item_id: int
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_item_id NUMBER; l_org_id NUMBER; l_status VARCHAR2(1);
+        l_count NUMBER; l_data VARCHAR2(4000);
+      BEGIN
+        ego_item_pub.process_item(
+          p_api_version       => 1.0,
+          p_init_msg_list     => fnd_api.g_true,
+          p_commit            => fnd_api.g_false,
+          p_transaction_type  => 'CREATE',
+          p_template_name     => :template_name,
+          p_organization_id   => :master_organization_id,
+          p_segment1          => :item_number,
+          p_description       => :description,
+          p_primary_uom_code  => :primary_uom_code,
+          p_list_price_per_unit => :list_price,
+          x_inventory_item_id => l_item_id,
+          x_organization_id   => l_org_id,
+          x_return_status     => l_status,
+          x_msg_count         => l_count,
+          x_msg_data          => l_data);
+        :inventory_item_id := l_item_id;
+        :return_status := l_status;
+      END;
+
+  inv_assign_item_to_org:
+    description: Assign an existing master item to another inventory organization (EGO_ITEM_PUB.ASSIGN_ITEM_TO_ORG).
+    rollback_safe: true
+    params:
+      inventory_item_id: {type: int, required: true}
+      organization_id: {type: int, required: true, description: "Child inventory org"}
+    outputs:
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_count NUMBER;
+      BEGIN
+        ego_item_pub.assign_item_to_org(
+          p_api_version       => 1.0,
+          p_init_msg_list     => fnd_api.g_true,
+          p_commit            => fnd_api.g_false,
+          p_inventory_item_id => :inventory_item_id,
+          p_organization_id   => :organization_id,
+          x_return_status     => :return_status,
+          x_msg_count         => l_count);
+      END;
+
+  inv_assign_item_category:
+    description: >
+      Assign an item to a category in a category set
+      (INV_ITEM_CATEGORY_PUB.CREATE_CATEGORY_ASSIGNMENT). Master-controlled
+      category sets are assigned in the item master organization automatically.
+    rollback_safe: true
+    params:
+      inventory_item_id: {type: int, required: true}
+      organization_id: {type: int, required: true}
+      category_set_id: {type: int, required: true}
+      category_id: {type: int, required: true}
+    outputs:
+      return_status: str
+      used_organization_id: int
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_err NUMBER; l_count NUMBER; l_data VARCHAR2(4000);
+        l_org NUMBER := :organization_id;
+        l_ctl NUMBER;
+      BEGIN
+        SELECT control_level INTO l_ctl FROM mtl_category_sets_b WHERE category_set_id = :category_set_id;
+        IF l_ctl = 1 THEN   -- master level: assign in the master org, children inherit
+          SELECT master_organization_id INTO l_org FROM mtl_parameters WHERE organization_id = :organization_id;
+        END IF;
+        :used_organization_id := l_org;
+        inv_item_category_pub.create_category_assignment(
+          p_api_version       => 1.0,
+          p_init_msg_list     => fnd_api.g_true,
+          p_commit            => fnd_api.g_false,
+          x_return_status     => :return_status,
+          x_errorcode         => l_err,
+          x_msg_count         => l_count,
+          x_msg_data          => l_data,
+          p_category_id       => :category_id,
+          p_category_set_id   => :category_set_id,
+          p_inventory_item_id => :inventory_item_id,
+          p_organization_id   => l_org);
+      END;
+
+  inv_add_valid_category:
+    description: >
+      Add a category to a category set's list of valid categories
+      (INV_ITEM_CATEGORY_PUB.CREATE_VALID_CATEGORY), e.g. so Purchasing can
+      use it.
+    rollback_safe: true
+    params:
+      category_set_id: {type: int, required: true}
+      category_id: {type: int, required: true}
+      parent_category_id: {type: int, description: "Only for hierarchical category sets"}
+    outputs:
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_err NUMBER; l_count NUMBER; l_data VARCHAR2(4000);
+      BEGIN
+        inv_item_category_pub.create_valid_category(
+          p_api_version        => 1.0,
+          p_init_msg_list      => fnd_api.g_true,
+          p_commit             => fnd_api.g_false,
+          p_category_set_id    => :category_set_id,
+          p_category_id        => :category_id,
+          p_parent_category_id => :parent_category_id,
+          x_return_status      => :return_status,
+          x_errorcode          => l_err,
+          x_msg_count          => l_count,
+          x_msg_data           => l_data);
+      END;
+
+  inv_create_locator:
+    description: >
+      Create a stock locator in a subinventory (INV_LOC_WMS_PUB.CREATE_LOCATOR).
+      concatenated_segments uses the Stock Locators flexfield delimiter, e.g.
+      A.1.1 for Row.Rack.Bin; trailing empty segments (project/task) are added
+      automatically. Values must fit each segment's value set (check with
+      ebs_describe_flexfields or FND_ID_FLEX_SEGMENTS, id_flex_code MTLL).
+      Fails if the subinventory is not under locator control. Run with an
+      Inventory responsibility.
+    rollback_safe: true
+    params:
+      organization_id: {type: int, required: true}
+      subinventory_code: {type: str, required: true}
+      concatenated_segments: {type: str, required: true}
+      description: {type: str}
+      picking_order: {type: int}
+    outputs:
+      inventory_location_id: int
+      locator_exists: str
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_count NUMBER; l_data VARCHAR2(4000);
+        l_segs  VARCHAR2(2000) := :concatenated_segments;
+        l_delim VARCHAR2(1);
+        l_need  NUMBER;
+      BEGIN
+        -- the API wants every displayed segment, so pad e.g. 'A.1.1' to 'A.1.1..'
+        SELECT st.concatenated_segment_delimiter,
+               (SELECT COUNT(*) FROM fnd_id_flex_segments sg
+                 WHERE sg.application_id = st.application_id AND sg.id_flex_code = st.id_flex_code
+                   AND sg.id_flex_num = st.id_flex_num AND sg.enabled_flag = 'Y' AND sg.display_flag = 'Y')
+          INTO l_delim, l_need
+          FROM fnd_id_flex_structures st
+         WHERE st.application_id = 401 AND st.id_flex_code = 'MTLL' AND st.enabled_flag = 'Y' AND ROWNUM = 1;
+        WHILE REGEXP_COUNT(l_segs, '\' || l_delim) + 1 < l_need LOOP
+          l_segs := l_segs || l_delim;
+        END LOOP;
+        inv_loc_wms_pub.create_locator(
+          x_return_status           => :return_status,
+          x_msg_count               => l_count,
+          x_msg_data                => l_data,
+          x_inventory_location_id   => :inventory_location_id,
+          x_locator_exists          => :locator_exists,
+          p_organization_id         => :organization_id,
+          p_organization_code       => NULL,
+          p_concatenated_segments   => l_segs,
+          p_description             => :description,
+          p_inventory_location_type => 3,
+          p_picking_order           => :picking_order,
+          p_location_maximum_units  => NULL,
+          p_subinventory_code       => :subinventory_code,
+          p_location_weight_uom_code => NULL,
+          p_max_weight              => NULL,
+          p_volume_uom_code         => NULL,
+          p_max_cubic_area          => NULL,
+          p_x_coordinate            => NULL,
+          p_y_coordinate            => NULL,
+          p_z_coordinate            => NULL,
+          p_physical_location_id    => NULL,
+          p_pick_uom_code           => NULL,
+          p_dimension_uom_code      => NULL,
+          p_length                  => NULL,
+          p_width                   => NULL,
+          p_height                  => NULL,
+          p_status_id               => 1,
+          p_dropping_order          => NULL);
+      END;
+
+  ap_create_supplier:
+    description: >
+      Create a supplier (AP_VENDOR_PUB_PKG.CREATE_VENDOR). Leave
+      supplier_number empty when supplier numbering is automatic (Financials /
+      Payables options). Add sites with ap_create_supplier_site.
+    rollback_safe: true
+    params:
+      supplier_name: {type: str, required: true}
+      supplier_number: {type: str, description: "Only for manual supplier numbering"}
+      supplier_type: {type: str, description: "VENDOR TYPE lookup code, e.g. VENDOR"}
+      start_date: {type: date}
+    outputs:
+      vendor_id: int
+      party_id: int
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_rec   ap_vendor_pub_pkg.r_vendor_rec_type;
+        l_count NUMBER; l_data VARCHAR2(4000);
+      BEGIN
+        l_rec.vendor_name             := :supplier_name;
+        l_rec.segment1                := :supplier_number;
+        l_rec.vendor_type_lookup_code := :supplier_type;
+        l_rec.start_date_active       := NVL(:start_date, TRUNC(SYSDATE));
+        ap_vendor_pub_pkg.create_vendor(
+          p_api_version   => 1.0,
+          p_init_msg_list => fnd_api.g_true,
+          p_commit        => fnd_api.g_false,
+          x_return_status => :return_status,
+          x_msg_count     => l_count,
+          x_msg_data      => l_data,
+          p_vendor_rec    => l_rec,
+          x_vendor_id     => :vendor_id,
+          x_party_id      => :party_id);
+      END;
+
+  ap_create_supplier_site:
+    description: >
+      Create a supplier site in an operating unit (AP_VENDOR_PUB_PKG.CREATE_VENDOR_SITE)
+      as purchasing and/or pay site.
+    mo_product: SQLAP
+    rollback_safe: true
+    params:
+      vendor_id: {type: int, required: true}
+      org_id: {type: int, required: true, description: "Operating unit"}
+      site_code: {type: str, required: true}
+      country: {type: str, required: true, description: "Territory code"}
+      address_line1: {type: str, required: true}
+      city: {type: str}
+      purchasing_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+      pay_site: {type: str, default: "Y", allowed: ["Y", "N"]}
+    outputs:
+      vendor_site_id: int
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      DECLARE
+        l_rec   ap_vendor_pub_pkg.r_vendor_site_rec_type;
+        l_count NUMBER; l_data VARCHAR2(4000);
+        l_party_site NUMBER; l_loc NUMBER;
+      BEGIN
+        l_rec.vendor_id            := :vendor_id;
+        l_rec.org_id               := :org_id;
+        l_rec.vendor_site_code     := :site_code;
+        l_rec.country              := :country;
+        l_rec.address_line1        := :address_line1;
+        l_rec.city                 := :city;
+        l_rec.purchasing_site_flag := :purchasing_site;
+        l_rec.pay_site_flag        := :pay_site;
+        ap_vendor_pub_pkg.create_vendor_site(
+          p_api_version     => 1.0,
+          p_init_msg_list   => fnd_api.g_true,
+          p_commit          => fnd_api.g_false,
+          x_return_status   => :return_status,
+          x_msg_count       => l_count,
+          x_msg_data        => l_data,
+          p_vendor_site_rec => l_rec,
+          x_vendor_site_id  => :vendor_site_id,
+          x_party_site_id   => l_party_site,
+          x_location_id     => l_loc);
+      END;

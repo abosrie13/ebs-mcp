@@ -1,0 +1,280 @@
+# EBS R12 implementation / setup know-how. Served by ebs_get_hints('setup_...').
+# Generic rules only: no customer names, accounts, people or document text.
+# Each topic: summary, order (setup sequence), rules, tables (where the setup
+# lives, to check it), checks (read-only SQL; :binds), errors (symptom -> fix).
+# Private, customer-specific notes belong in ~/.ebs-query/knowledge/*.yaml,
+# which merges into the same topics and is never part of the shared project.
+
+setup_actions:
+  summary: Saved setup actions (official APIs) -- what each does and the context it needs.
+  rules:
+    - "Always: ebs_prepare_action(name, params, dry_run=true) -> show the preview -> only after the person's yes, ebs_commit_action(token, confirmed=true)."
+    - "Users and people: fnd_user_create (no password -- the person resets it in EBS), fnd_user_link_employee, fnd_user_add_responsibility, fnd_user_set_end_date, hr_create_employee, hr_create_location."
+    - "Responsibilities and profiles: fnd_responsibility_copy (copy a seeded/existing one, profiles + exclusions, optional user), fnd_profile_save (blank value removes it)."
+    - "Purchasing: po_create_buyer, po_create_requisition (via Requisition Import), po_cancel_document, ap_create_supplier, ap_create_supplier_site."
+    - "Inventory: inv_create_item (from a template in the master org), inv_assign_item_to_org, inv_add_valid_category, inv_assign_item_category (switches to the master org for master-controlled sets), inv_create_locator."
+    - "Context: run org-specific actions with a responsibility that has access to that OU/org (responsibility=..., org_id=...). Supplier sites need a Payables/Purchasing responsibility of the OU; locators need an Inventory responsibility."
+    - "Concurrent programs (Replicate Seed Data, Fill Employee Hierarchy, ...) run through submit_concurrent_request -- see setup_programs."
+    - "No official API -> do it in the EBS screen, then verify with the setup_ topic checks: subinventories, organization parameters, financials/purchasing/receiving options, document types, approval groups/assignments, position hierarchies, shipping networks, period opening."
+
+setup_programs:
+  summary: Concurrent programs that setups depend on -- application + short name for submit_concurrent_request.
+  rules:
+    - "Submit with ebs_prepare_action('submit_concurrent_request', {application, program, arguments}) using the short names below; check parameters first with ebs_find_concurrent_program. Single-OU programs need org_id."
+    - "Replicate Seed Data -- AK / AKXMOSED: after creating an operating unit."
+    - "Security List Maintenance -- PER / PERSLM: after changing an HR/MO security profile."
+    - "Fill Employee Hierarchy -- PO / POCFH: after any employee, position or position hierarchy change (schedule it)."
+    - "Workflow Background Process -- FND / FNDWFBG: needed when PO: Workflow Processing Mode = Background (schedule it)."
+    - "Receiving Transaction Processor -- PO / RVCTP: when RCV: Processing Mode = Batch."
+    - "Requisition Import -- PO / REQIMPORT; Create Releases -- PO / PORELGEN; Create Internal Orders -- PO / POCISO; Order Import -- ONT / OEOIMP; Interface Trip Stop - SRS -- WSH / WSHINTERFACES."
+    - "Min-max planning report -- INV / INVISMMX; Generate automatic schedule requests -- INV / INCACS; Generate cycle count requests -- INV / INCACG; Update item statuses with pending statuses -- INV / INCIPS."
+    - "Copy Inventory Organization -- INV / INVISCOR; Activate Onhand Level Material Status Tracking -- INV / INVUPMST; International HRMS Setup -- PAY / PYINTSTU."
+
+setup_foundation:
+  summary: Enterprise structure before any module -- locations, organizations, multi-org, security, responsibilities.
+  order:
+    - "Locations (HR): enable the country address style first if missing (International HRMS Setup request)."
+    - "Key flexfields needed by HR (Job, Position, Grade, People Group) if HRMS is not already set up."
+    - "Ledger (GL) -> legal entity -> business group -> operating unit (HR organization with Operating Unit classification + ledger/LE)."
+    - "Run 'Replicate Seed Data' (System Administrator) for every new operating unit."
+    - "Security profile (HR: Security Profile / MO: Security Profile) listing the OUs; run 'Security List Maintenance' after changing it."
+    - "Copy a seeded responsibility for the new OU and set its responsibility-level profiles (see rules)."
+    - "Employees, jobs/positions, users linked to employees (FND_USER.EMPLOYEE_ID)."
+  rules:
+    - "One location per inventory organization; a location without an inventory org can be used as a deliver-to anywhere."
+    - "Responsibility-level profiles a module responsibility normally needs: MO: Operating Unit and/or MO: Security Profile (+ MO: Default Operating Unit), HR: Business Group, HR: Security Profile, GL Ledger Name, HR:User Type. Inventory adds TP:INV Transaction processing mode, INV:Override Neg for Backflush."
+    - "MO: Security Profile wins over MO: Operating Unit when both are set. A blank responsibility value falls back to the site value."
+    - "Create a responsibility as a copy of a seeded one (ebs_prepare_action('fnd_responsibility_copy')) so menu, request group and exclusions match, then adjust profiles."
+    - "Users need an employee link for anything that acts as a person: requisition preparer/requester, buyer, approver, receiver, move order approver."
+  tables:
+    - "Locations HR_LOCATIONS_ALL; organizations HR_ALL_ORGANIZATION_UNITS + HR_ORGANIZATION_INFORMATION (org_information_context = 'CLASS', org_information1 = 'OPERATING_UNIT' / 'INV' / 'HR_BG' / 'HR_ORG')."
+    - "OUs HR_OPERATING_UNITS; inventory org -> OU/ledger ORG_ORGANIZATION_DEFINITIONS; legal entities XLE_ENTITY_PROFILES."
+    - "Security profiles PER_SECURITY_PROFILES, its OU list PER_ORGANIZATION_LIST (filled by Security List Maintenance)."
+  checks:
+    - name: operating units and ledgers
+      sql: "SELECT organization_id, name, set_of_books_id, default_legal_context_id, date_to FROM hr_operating_units ORDER BY name"
+    - name: inventory orgs of an OU
+      sql: "SELECT organization_id, organization_code, organization_name, inventory_enabled_flag FROM org_organization_definitions WHERE operating_unit = :org_id ORDER BY organization_code"
+  errors:
+    - "Saving a location fails with FRM-40735 / ORA-29273 -> clear the site value of profile 'IRC: Geocode Host'."
+    - "Country missing in the location address LOV -> run International HRMS Setup for that country (LOV is PER_TERRITORIES)."
+    - "Screens of a new OU show no data or lookups -> Replicate Seed Data was not run for it."
+    - "OU missing from the OU list of a responsibility -> security profile does not include it, or Security List Maintenance not run."
+
+setup_inventory_org:
+  summary: Inventory flexfields, calendar, master/child organizations, parameters, subinventories, locators, UOM, periods.
+  order:
+    - "Key flexfields: System Items (one structure), Item Categories (several structures allowed), Item Catalogs, Stock Locators, Account Aliases, Sales Orders. Freeze and compile each."
+    - "Workday calendar + exception template; build the calendar."
+    - "Item master organization first, then child inventory orgs (all point to the same master)."
+    - "Organization parameters (Inventory, Costing, Other Accounts, Revision/Lot/Serial, ATP/Pick/Sourcing, Inter-org)."
+    - "Organization access (restrict which responsibilities see which orgs; optional)."
+    - "Receiving options per org (Purchasing)."
+    - "UOM classes -> UOMs -> conversions."
+    - "Subinventories -> locators."
+    - "Shipping networks between orgs (inter-org transfers, internal requisitions)."
+    - "Open the first inventory accounting period."
+  rules:
+    - "Compile the Stock Locators flexfield even if locators are not used: onhand and transaction reports need it frozen."
+    - "Sales Order flexfield: Order Number, Order Type, Order Source; value sets char, max size 40, validation None; Required = Yes; right-justify zero-fill = No. Profile OM: Source Code fills segment 3."
+    - "Item flexfield structure for other modules comes from profile OE: Item Flexfield."
+    - "Oracle recommends one item master used only for item definition. Items cannot be copied between two masters."
+    - "Locator control precedence: organization > subinventory > item. Subinventory-level choice only when org = 'Determined at subinventory level'."
+    - "WMS-enabled orgs need locator control and cannot be un-enabled after transactions."
+    - "Material account and costing method cannot change after transactions. Standard costing needs PPV, AP accrual, IPV, expense, sales, COGS accounts; average costing needs material, average cost variance, AP accrual, IPV, expense, sales, COGS."
+    - "Move order timeout 0 days + Approve automatically = no move-order approval."
+    - "Subinventory Quantity Tracked / Asset flags can only change with no onhand. Receiving-type subinventories are not onhand and not reservable."
+    - "UOM base unit of a class cannot be changed; abbreviation max 3 characters; a non-base UOM needs a conversion to the base before it can be used on an item. Inventory keeps 5 decimals: a quantity that rounds to 0 is not processed."
+    - "Use 'Copy Inventory Organization' (Organization Copy interface) to clone many orgs with parameters, subinventories, items, categories and shipping networks."
+    - "Inter-org transfer via intransit needs Financials, Purchasing and Receiving options for the OU and an open Purchasing period."
+  tables:
+    - "Parameters MTL_PARAMETERS (master_organization_id, calendar_code, stock_locator_control_code, wms_enabled_flag, negative_inv_receipt_code, accounts); costing CST_COST_TYPES / MTL_PARAMETERS.primary_cost_method."
+    - "Calendars BOM_CALENDARS, BOM_CALENDAR_DATES. Organization access ORG_ACCESS. Receiving options RCV_PARAMETERS."
+    - "Subinventories MTL_SECONDARY_INVENTORIES; locators MTL_ITEM_LOCATIONS; UOM MTL_UNITS_OF_MEASURE_VL, MTL_UOM_CLASSES_VL, MTL_UOM_CONVERSIONS, MTL_UOM_CLASS_CONVERSIONS."
+    - "Shipping networks MTL_INTERORG_PARAMETERS; periods ORG_ACCT_PERIODS (open_flag)."
+  checks:
+    - name: org parameters
+      sql: "SELECT p.organization_id, p.organization_code, p.master_organization_id, p.calendar_code, p.primary_cost_method, p.stock_locator_control_code, p.wms_enabled_flag FROM mtl_parameters p ORDER BY p.organization_code"
+    - name: open inventory periods for an org
+      sql: "SELECT period_name, period_start_date, schedule_close_date, open_flag FROM org_acct_periods WHERE organization_id = :organization_id AND open_flag = 'Y' ORDER BY period_start_date"
+    - name: subinventories of an org
+      sql: "SELECT secondary_inventory_name, description, quantity_tracked, asset_inventory, locator_type, reservable_type, disable_date FROM mtl_secondary_inventories WHERE organization_id = :organization_id ORDER BY 1"
+    - name: shipping networks from an org
+      sql: "SELECT from_organization_id, to_organization_id, intransit_type, fob_point, internal_order_required_flag FROM mtl_interorg_parameters WHERE from_organization_id = :organization_id"
+  errors:
+    - "Transactions fail 'No open period' -> open the inventory period (Inventory Accounting Periods) for that date."
+    - "Item not in the LOV of a direct org transfer -> item not assigned to the destination org, or revision/lot control differs between orgs."
+    - "Expense-to-asset subinventory transfer refused -> profile INV: Allow Expense to Asset Transfer = Yes."
+
+setup_items:
+  summary: Item attributes, statuses, templates, categories, catalogs -- what to set before defining items.
+  order:
+    - "Item attribute controls (master vs org level) -> item statuses -> user item types / templates -> category flexfield, categories, category sets, default category sets -> catalogs (optional) -> items in master -> assign to orgs."
+  rules:
+    - "Item-defining attributes (Inventory Item, Purchased, Customer Ordered, Internal Ordered, Costing Enabled, Engineering...) auto-assign the item to that functional area's default category set."
+    - "Status attributes (Stockable, Transactable, Purchasable, BOM Allowed, Build in WIP, Customer/Internal Orders Enabled, Invoice Enabled) need their defining attribute = Yes. Item status sets (not updatable), defaults, or ignores each one per Item Attribute Controls."
+    - "Cannot change with onhand quantity: revision control, lot control, lot expiration, serial control, locator control (for master-controlled attributes the check sums all child orgs)."
+    - "For WIP an item cannot be both lot and serial controlled."
+    - "Purchasing needs valid categories in the Purchasing category set before any requisition/PO."
+    - "List Price is required for min-max / replenishment to create requisitions automatically."
+    - "Purchasing/receiving attributes left blank take the Purchasing Options / Receiving Options value."
+    - "Assigning an item to an org copies master-level and org-level default category sets only, not manual org-level assignments."
+    - "Defaults for new items: profiles INV: Default Primary Unit of Measure and INV: Default Item Status."
+    - "Internal requisition items need: Inventory Item, Stockable, Transactable, Internal Ordered + Enabled, Shippable, OE Transactable, Customer Ordered (for the internal sales order)."
+  tables:
+    - "Items MTL_SYSTEM_ITEMS_B (per org); attribute control MTL_ITEM_ATTRIBUTES (control_level 1 master, 2 org); statuses MTL_ITEM_STATUS_TL + MTL_STATUS_ATTRIBUTE_VALUES; templates MTL_ITEM_TEMPLATES_B."
+    - "Categories MTL_CATEGORIES_B, sets MTL_CATEGORY_SETS_B, defaults MTL_DEFAULT_CATEGORY_SETS (functional_area_id), valid list MTL_CATEGORY_SET_VALID_CATS, assignments MTL_ITEM_CATEGORIES."
+    - "Catalogs MTL_ITEM_CATALOG_GROUPS_B, MTL_DESCRIPTIVE_ELEMENTS, MTL_DESCR_ELEMENT_VALUES. Item-subinventory restrictions MTL_ITEM_SUB_INVENTORIES / MTL_SECONDARY_LOCATORS."
+  checks:
+    - name: default category set per functional area
+      sql: "SELECT d.functional_area_id, cs.category_set_name FROM mtl_default_category_sets d JOIN mtl_category_sets_vl cs ON cs.category_set_id = d.category_set_id ORDER BY 1"
+    - name: key flags of an item in an org
+      sql: "SELECT segment1, inventory_item_status_code, inventory_item_flag, stock_enabled_flag, mtl_transactions_enabled_flag, purchasing_item_flag, purchasing_enabled_flag, internal_order_flag, internal_order_enabled_flag, shippable_item_flag, so_transactions_flag, lot_control_code, serial_number_control_code, list_price_per_unit FROM mtl_system_items_b WHERE organization_id = :organization_id AND segment1 = :item"
+
+setup_inv_transactions:
+  summary: Transaction setup, processing modes, managers, move orders, lots/serials, counts.
+  rules:
+    - "Profile TP:INV Transaction Processing Mode: On-line, Immediate concurrent, Background, or Form level (then per-form TP:INV profiles). Background/concurrent modes need the transaction managers running."
+    - "Pending/failed transactions: MTL_TRANSACTIONS_INTERFACE (Transaction Open Interface form) and MTL_MATERIAL_TRANSACTIONS_TEMP (Pending Transactions). Clear both before period close or a physical inventory snapshot."
+    - "Transaction type = source type + action (MTL_TRANSACTION_TYPES); reasons MTL_TRANSACTION_REASONS; account aliases MTL_GENERIC_DISPOSITIONS."
+    - "Move orders MTL_TXN_REQUEST_HEADERS/LINES: requisition (needs approval only if the item has a planner), replenishment and pick wave (pre-approved). Allocation creates a pending transaction that reduces available quantity."
+    - "Lots MTL_LOT_NUMBERS: expired lots stay onhand and transactable but cannot be reserved past expiry. Serials MTL_SERIAL_NUMBERS.current_status (MFG_LOOKUPS 'SERIAL_NUM_STATUS'). Profile INV: Restrict Receipt of Serials blocks re-receiving an issued serial."
+    - "Cycle count: generate automatic schedule -> generate count requests (snapshot of onhand at run time, so run when ready to count) -> enter -> approve -> adjust. Zero-quantity items only if the option is set."
+    - "Physical inventory: snapshot -> tags -> counts -> approve -> process adjustments (after that no new tags) -> purge."
+    - "Min-max report can create requisitions; their status follows INV:Minmax Reorder Approval; replenishment counts follow INV: Replenishment Count Requisition Approval."
+  tables:
+    - "Onhand MTL_ONHAND_QUANTITIES_DETAIL; history MTL_MATERIAL_TRANSACTIONS; reservations MTL_RESERVATIONS; cycle count MTL_CYCLE_COUNT_HEADERS / _ITEMS / _ENTRIES; physical inventory MTL_PHYSICAL_INVENTORIES / MTL_PHYSICAL_INVENTORY_TAGS; ABC MTL_ABC_COMPILE_HEADERS / MTL_ABC_ASSIGNMENT_GROUPS."
+  checks:
+    - name: stuck interface transactions
+      sql: "SELECT organization_id, transaction_type_id, process_flag, error_code, error_explanation, COUNT(*) n FROM mtl_transactions_interface GROUP BY organization_id, transaction_type_id, process_flag, error_code, error_explanation ORDER BY n DESC"
+    - name: pending transactions per org
+      sql: "SELECT organization_id, transaction_type_id, process_flag, error_code, COUNT(*) n FROM mtl_material_transactions_temp GROUP BY organization_id, transaction_type_id, process_flag, error_code ORDER BY n DESC"
+
+setup_purchasing:
+  summary: Purchasing implementation -- options, numbering, buyers, document types, periods, profiles.
+  order:
+    - "Foundation done (setup_foundation): OU, responsibility with profiles, employees linked to users."
+    - "Financials Options per OU: business group, inventory organization (item master), position hierarchies yes/no, supplier numbering, default accounts."
+    - "Purchasing Options per OU: tolerances, receipt close point, numbering for requisitions/POs/RFQs/quotations, accrual (Period End vs At Receipt), default order type for internal requisitions."
+    - "Receiving Options per inventory org."
+    - "Buyers (employees)."
+    - "Document types: approval path, security/access level, forward method, archive."
+    - "Approval setup (setup_po_approvals)."
+    - "Open Purchasing periods (and GL / AP periods)."
+    - "Line types, UOMs, items and Purchasing category set valid categories."
+  rules:
+    - "Financials Options inventory organization must share the OU's ledger; do not change it once used."
+    - "Automatic document numbering gives numeric numbers only; if anything imports alphanumeric numbers choose Alphanumeric. Requisition Import / Min-max / MRP requisitions need automatic requisition numbering."
+    - "Accrual: expense items Period End or At Receipt; inventory items always at receipt. Cash basis -> Period End."
+    - "Price tolerance: auto-created PO line price over the requisition price beyond the % / amount blocks approval when Enforce is checked; zero-price requisition lines skip the check."
+    - "Requisition Import 'group by' default (All/Buyer/Category/Item/Location/Supplier) is set in Purchasing Options."
+    - "Supplier on hold only blocks PO approval when Enforce Supplier Hold is checked."
+    - "Profiles worth checking: PO: Workflow Processing Mode (Background needs the Workflow Background Process scheduled), PO: Legal Requisition Type, PO: Release During ReqImport, PO: Automatic Document Sourcing, MRP: Default Sourcing Assignment Set, RCV: Processing Mode, RCV: Allow routing override, Account Generator: Purge Runtime Data = Yes, PO: Set Debug Workflow ON = No."
+  tables:
+    - "Financials options FINANCIALS_SYSTEM_PARAMS_ALL (org_id, inventory_organization_id, business_group_id, use_positions_flag)."
+    - "Purchasing options PO_SYSTEM_PARAMETERS_ALL; numbering PO_UNIQUE_IDENTIFIER_CONT_ALL (table_name, current_max_unique_identifier, org_id); receiving options RCV_PARAMETERS."
+    - "Buyers PO_AGENTS (agent_id = person_id); document types PO_DOCUMENT_TYPES_ALL_B / _TL; periods GL_PERIOD_STATUSES application_id 201 (PO); line types PO_LINE_TYPES."
+  checks:
+    - name: financials + purchasing options present per OU
+      sql: "SELECT o.organization_id org_id, o.name, f.inventory_organization_id, f.business_group_id, f.use_positions_flag, CASE WHEN p.org_id IS NULL THEN 'MISSING' ELSE 'OK' END purchasing_options FROM hr_operating_units o LEFT JOIN financials_system_params_all f ON f.org_id = o.organization_id LEFT JOIN po_system_parameters_all p ON p.org_id = o.organization_id ORDER BY o.name"
+    - name: open purchasing periods for an OU ledger
+      sql: "SELECT ps.period_name, ps.closing_status, ps.start_date, ps.end_date FROM gl_period_statuses ps JOIN hr_operating_units o ON o.set_of_books_id = ps.set_of_books_id WHERE ps.application_id = 201 AND o.organization_id = :org_id AND ps.closing_status = 'O' ORDER BY ps.start_date"
+    - name: document numbering of an OU
+      sql: "SELECT table_name, current_max_unique_identifier FROM po_unique_identifier_cont_all WHERE org_id = :org_id ORDER BY table_name"
+    - name: active buyers
+      sql: "SELECT a.agent_id, p.full_name, a.start_date_active, a.end_date_active FROM po_agents a JOIN per_all_people_f p ON p.person_id = a.agent_id AND TRUNC(SYSDATE) BETWEEN p.effective_start_date AND p.effective_end_date WHERE NVL(a.end_date_active, SYSDATE + 1) > SYSDATE ORDER BY p.full_name"
+  errors:
+    - "Need-by / GL date rejected -> Purchasing (201) or GL period not open for that date."
+    - "Approval stays 'In Process' -> PO: Workflow Processing Mode = Background and the Workflow Background Process is not running."
+    - "'You are not an employee' / cannot be buyer -> user has no employee, or employee not defined as a buyer."
+
+setup_po_approvals:
+  summary: Requisition and PO approval -- position vs supervisor hierarchy, approval groups and assignments.
+  rules:
+    - "Financials Options 'Use Approval Hierarchies' = Yes -> position hierarchies; No -> employee/supervisor chain."
+    - "Position route: positions on jobs, position hierarchy (per document type), employees assigned to positions, then run 'Fill Employee Hierarchy' after any employee/position/hierarchy change (schedule it, e.g. hourly)."
+    - "Approval groups hold rules: Document Total, Account Range, Item Range, Item Category Range, Location. Include rules need an amount limit; the most restrictive limit applies; anything not included is excluded for accounts."
+    - "Approval assignments link a group to a job or position per document type with effective dates."
+    - "Document types set: owner can approve, can change forward-to, forward method (Direct / Hierarchy), default hierarchy, security level (Public / Private / Purchasing / Hierarchy) and access level. Hierarchy security needs the security hierarchy in Purchasing Options."
+    - "Fill Employee Hierarchy errors for positions with no holder are harmless."
+  tables:
+    - "Position hierarchies PER_POSITION_STRUCTURES / PER_POS_STRUCTURE_VERSIONS / PER_POS_STRUCTURE_ELEMENTS; filled result PO_EMPLOYEE_HIERARCHIES_ALL."
+    - "Approval groups PO_CONTROL_GROUPS_ALL + PO_CONTROL_RULES; assignments PO_POSITION_CONTROLS_ALL (job_id / position_id, control_function_id, control_group_id)."
+    - "Action history PO_ACTION_HISTORY; workflow WF_ITEMS / WF_ITEM_ACTIVITY_STATUSES (item types REQAPPRV, POAPPRV)."
+  checks:
+    - name: approval assignments of an OU
+      sql: "SELECT pc.job_id, pc.position_id, cf.control_function_name, cg.control_group_name, pc.start_date, pc.end_date FROM po_position_controls_all pc JOIN po_control_functions cf ON cf.control_function_id = pc.control_function_id JOIN po_control_groups_all cg ON cg.control_group_id = pc.control_group_id WHERE pc.org_id = :org_id ORDER BY cf.control_function_name"
+  errors:
+    - "'No approver found' / requisition returns to preparer -> preparer's job/position has no approval assignment for that document type, or Fill Employee Hierarchy not run."
+    - "Approver cannot approve the amount -> approval group limit or account/category range excludes the document; check the group rules."
+
+setup_receiving:
+  summary: Receiving options, routings, tolerances, processing mode.
+  rules:
+    - "Routing: Direct delivery / Standard (receive then deliver) / Inspection required. Overriding a routing at receipt needs RCV: Allow routing override = Yes."
+    - "RCV: Processing Mode Online / Immediate / Batch; Batch needs 'Receiving Transaction Processor' scheduled."
+    - "Tolerances: days early/late (calendar days from promise date, else need-by), over-receipt % with None/Warning/Reject, enforce ship-to."
+    - "Unordered receipts must later be matched to a PO with the same supplier, approved shipment in that org, not closed/cancelled."
+    - "Express receipt: all lines from one supplier; for final destination the PO needs requestor (and subinventory for inventory)."
+    - "Substitute receipts need item relationships defined first."
+    - "Receipt close point (Received / Accepted / Delivered) + receipt close tolerance close shipments for receiving; status only -- more can still be received."
+  tables:
+    - "Options RCV_PARAMETERS; receipts RCV_SHIPMENT_HEADERS / RCV_SHIPMENT_LINES / RCV_TRANSACTIONS; pending RCV_TRANSACTIONS_INTERFACE (+ PO_INTERFACE_ERRORS by interface_transaction_id)."
+  checks:
+    - name: stuck receiving interface rows
+      sql: "SELECT i.interface_transaction_id, i.processing_status_code, i.transaction_status_code, i.transaction_type, i.creation_date, e.error_message FROM rcv_transactions_interface i LEFT JOIN po_interface_errors e ON e.interface_line_id = i.interface_transaction_id WHERE i.processing_status_code <> 'COMPLETED' OR i.transaction_status_code = 'ERROR' ORDER BY i.creation_date DESC"
+
+setup_internal_requisitions:
+  summary: Internal requisition -> internal sales order -> pick/ship -> receipt, across or within OUs.
+  order:
+    - "Items internally orderable (see setup_items)."
+    - "Shipping network source -> destination org (Internal Order Required, intransit or direct, FOB, routing)."
+    - "Internal (deliver-to) location of the destination org associated to an internal customer ship-to site (Customer Association on the location)."
+    - "Purchasing Options of the SOURCE org's OU: Order Type for internal requisitions (an OM order type of that OU) and order source Internal."
+    - "Order Management: order type with workflow, price list, shipping roles/parameters, document sequence."
+    - "Run: Create Internal Orders (PO) -> Order Import (OM, source Internal) -> Pick Release -> Ship Confirm -> Interface Trip Stop -> receive in destination org."
+  rules:
+    - "Create the internal customer in the operating unit of the SOURCE inventory organization."
+    - "Cross-OU internal requisitions: both OUs must be in the HR: Security Profile used."
+    - "If lot, serial or revision control exists in both orgs, the shipping network must use intransit."
+    - "A requisition line already sent to OM has TRANSFERRED_TO_OE_FLAG = 'Y'; reprocessing needs that reset and Create Internal Orders run again."
+    - "Restrict users to internal requisitions with PO: Legal Requisition Type = Internal."
+    - "Intercompany invoice price comes from the transfer price list unless INV: Advanced Pricing for Intercompany Invoice = Yes."
+  tables:
+    - "Location -> customer association PO_LOCATION_ASSOCIATIONS_ALL; OM interface OE_HEADERS_IFACE_ALL / OE_LINES_IFACE_ALL (order_source_id 10 = Internal, orig_sys_document_ref = requisition header id); orders OE_ORDER_HEADERS_ALL (source_document_id = requisition_header_id)."
+  checks:
+    - name: deliver-to locations missing a customer association
+      sql: "SELECT l.location_id, l.location_code, l.inventory_organization_id FROM hr_locations_all l WHERE l.inventory_organization_id IS NOT NULL AND NVL(l.inactive_date, SYSDATE + 1) > SYSDATE AND NOT EXISTS (SELECT 1 FROM po_location_associations_all a WHERE a.location_id = l.location_id) ORDER BY l.location_code"
+  errors:
+    - "'Destination location requires customer association' -> associate the deliver-to location with the internal customer's ship-to site."
+    - "Create Internal Orders completes but no sales order -> order type in Purchasing Options not of the source org's OU, purchasing options missing for that OU, or line already flagged transferred."
+    - "Order Import errors for internal orders -> check OE_HEADERS_IFACE_ALL / OE_LINES_IFACE_ALL error_flag and the import log; usually price list, customer site or order type."
+
+setup_sourcing_asl:
+  summary: Approved Supplier List, sourcing rules, automatic document sourcing and Create Releases.
+  rules:
+    - "PO: Automatic Document Sourcing = Yes -> defaults the source agreement/quotation from the ASL; No -> sourcing rules + ASL source documents."
+    - "Blanket agreements default before quotations even if the quotation is newer."
+    - "Purchasing uses one assignment set: profile MRP: Default Sourcing Assignment Set (must be set when sourcing rules are used). MRP: Sourcing Rule Category Set shows category assignments."
+    - "Create Releases (or PO: Release During ReqImport = Yes) needs: approved blanket, ASL entry for item+supplier with release method Automatic Release (or Release/Review), sourcing rule assigned in the default assignment set, release amount above the line minimum."
+    - "ASL statuses carry business rules (allow PO approval, allow sourcing); item flag 'Use Approved Supplier' enforces the ASL on POs."
+    - "'Document Sourcing Rules Creation Process' builds sourcing rules/ASL from blanket lines; failures go to the interface errors report (PO_DOCS_OPEN_INTERFACE)."
+  tables:
+    - "ASL PO_APPROVED_SUPPLIER_LIST, PO_ASL_ATTRIBUTES (release_generation_method), PO_ASL_DOCUMENTS, PO_ASL_STATUSES."
+    - "Sourcing MRP_SOURCING_RULES, MRP_SR_RECEIPT_ORG, MRP_SR_SOURCE_ORG, MRP_SR_ASSIGNMENTS, MRP_ASSIGNMENT_SETS."
+  checks:
+    - name: ASL entries of an item
+      sql: "SELECT asl.asl_id, asl.vendor_id, asl.vendor_site_id, asl.owning_organization_id, asl.using_organization_id, st.status, att.release_generation_method FROM po_approved_supplier_list asl LEFT JOIN po_asl_statuses st ON st.status_id = asl.asl_status_id LEFT JOIN po_asl_attributes att ON att.asl_id = asl.asl_id AND att.using_organization_id = asl.using_organization_id WHERE asl.item_id = :item_id"
+
+setup_isupplier_sourcing:
+  summary: iSupplier Portal supplier users and Oracle Sourcing responsibilities.
+  rules:
+    - "Supplier users are created from the supplier's contact (Contact Directory -> user account) or through supplier user registration; the user gets the iSupplier Portal responsibility."
+    - "iSupplier responsibilities are secured by the securing attributes ICX_SUPPLIER_ORG_ID, ICX_SUPPLIER_SITE_ID, ICX_SUPPLIER_CONTACT_ID (on the responsibility, values per user); without them the supplier user sees nothing."
+    - "External URLs for supplier users: profiles POS: External URL, POS: External Responsibility Flag = Yes on supplier responsibilities, PON: External Application Framework Agent for Sourcing."
+    - "Sourcing: copy Sourcing Super User (buyer side) and Sourcing Supplier (supplier side), set MO/HR/GL profiles as for Purchasing, give inventory organization access."
+    - "Buyers in Sourcing must be employees and defined as buyers; negotiations follow the Purchasing Options of the OU."
+  tables:
+    - "Responsibility securing attributes AK_RESP_SECURITY_ATTRIBUTES; user values AK_WEB_USER_SEC_ATTR_VALUES; negotiations PON_AUCTION_HEADERS_ALL / PON_AUCTION_ITEM_PRICES_ALL; bids PON_BID_HEADERS."
+  errors:
+    - "Supplier user logs in but sees no POs -> missing securing attribute values (supplier/site/contact) for that user."

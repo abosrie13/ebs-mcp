@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+config.yaml
+audit.jsonl
+# Personal notes about one instance (server, users, paths): never shared
+setup/WEEKDAY_CHECKLIST.md
+# Private knowledge belongs in ~/.ebs-query/knowledge/, but block a copy here too
+knowledge_private/

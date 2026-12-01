@@ -1,0 +1,292 @@
+# Registered PL/SQL API actions shipped with ebs-query-mcp.
+#
+# Every value reaches the block as a bind (:name) -- never spliced into text.
+# Each :bind must be declared under params (IN) or outputs (OUT); the loader
+# refuses the action otherwise.
+#
+#   rollback_safe: true  -> ebs_prepare_action(dry_run=true) may execute and
+#                           roll back. Only set it for APIs that do not commit
+#                           internally (pass p_commit => 'F' etc.).
+#   success: {output, in} -> commit only when that OUT value is in the list.
+#   mo_product           -> product short name for MO_GLOBAL.INIT (PO, SQLAP...).
+#
+# Signatures are the standard R12 public APIs. Test each one on a non-production
+# instance (dry_run first) before enabling actions on production.
+
+actions:
+
+  po_cancel_document:
+    description: >
+      Cancel a standard PO (whole document, or one line / shipment when ids are
+      given) through PO_DOCUMENT_CONTROL_PUB.CONTROL_DOCUMENT.
+    mo_product: PO
+    rollback_safe: true
+    params:
+      po_header_id: {type: int, required: true, description: "PO_HEADERS_ALL.PO_HEADER_ID"}
+      po_line_id: {type: int, description: "Cancel only this line (PO_LINES_ALL.PO_LINE_ID)"}
+      line_location_id: {type: int, description: "Cancel only this shipment"}
+      doc_subtype: {type: str, default: STANDARD, allowed: [STANDARD, BLANKET, CONTRACT, PLANNED]}
+      cancel_reason: {type: str, required: true}
+      cancel_reqs_flag: {type: str, default: "N", allowed: ["Y", "N"], description: "Also cancel backing requisitions"}
+      org_id: {type: int, required: true, description: "Operating unit of the PO"}
+    outputs:
+      return_status: str
+    success: {output: return_status, in: ["S"]}
+    plsql: |
+      BEGIN
+        po_document_control_pub.control_document(
+          p_api_version      => 1.0,
+          p_init_msg_list    => fnd_api.g_true,
+          p_commit           => fnd_api.g_false,
+          x_return_status    => :return_status,
+          p_doc_type         => 'PO',
+          p_doc_subtype      => :doc_subtype,
+          p_doc_id           => :po_header_id,
+          p_doc_num          => NULL,
+          p_release_id       => NULL,
+          p_release_num      => NULL,
+          p_doc_line_id      => :po_line_id,
+          p_doc_line_num     => NULL,
+          p_doc_line_loc_id  => :line_location_id,
+          p_doc_shipment_num => NULL,
+          p_action           => 'CANCEL',
+          p_action_date      => SYSDATE,
+          p_cancel_reason    => :cancel_reason,
+          p_cancel_reqs_flag => :cancel_reqs_flag,
+          p_print_flag       => 'N',
+          p_note_to_vendor   => NULL,
+          p_org_id           => :org_id);
+      END;
+
+  po_create_requisition:
+    description: >
+      Create a one-line purchase requisition through Requisition Import: inserts
+      the line into PO_REQUISITIONS_INTERFACE_ALL and submits REQIMPORT for that
+      batch (one transaction). With initiate_approval=Y the approval workflow
+      starts after import. Check the result with ebs_request_status(request_id)
+      and PO_INTERFACE_ERRORS for rejections.
+    mo_product: PO
+    rollback_safe: true
+    params:
+      org_id: {type: int, required: true, description: "Operating unit"}
+      preparer_id: {type: int, required: true, description: "Preparer person_id (FND_USER.EMPLOYEE_ID)"}
+      requestor_id: {type: int, required: true, description: "Deliver-to requester person_id"}
+      item_id: {type: int, description: "Inventory item id (or give item_description + category_id)"}
+      item_description: {type: str, description: "Required for a non-item (description) line"}
+      category_id: {type: int, description: "Purchasing category (required without item_id)"}
+      quantity: {type: float, required: true}
+      unit_price: {type: float, required: true}
+      uom: {type: str, required: true, description: "Unit of measure name, e.g. Each"}
+      need_by_date: {type: date, required: true}
+      dest_org_id: {type: int, required: true, description: "Destination (inventory) organization id"}
+      deliver_to_location_id: {type: int, required: true}
+      charge_account_id: {type: int, required: true, description: "GL code_combination_id"}
+      initiate_approval: {type: str, default: "Y", allowed: ["Y", "N"]}
+    outputs:
+      batch_id: int
+      request_id: int
+    success: {output: request_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        -- REQIMPORT (Pro*C POCIRM) holds batch_id in a 32-bit int: larger ids
+        -- silently match nothing. MMDDHH24MISS stays below 2,147,483,647.
+        l_batch NUMBER := TO_NUMBER(TO_CHAR(SYSDATE, 'MMDDHH24MISS'));
+      BEGIN
+        INSERT INTO po_requisitions_interface_all (
+          interface_source_code, batch_id, org_id, requisition_type,
+          authorization_status, preparer_id, deliver_to_requestor_id,
+          source_type_code, destination_type_code, item_id, item_description,
+          category_id, quantity, unit_price, unit_of_measure, need_by_date,
+          destination_organization_id, deliver_to_location_id, charge_account_id,
+          creation_date, created_by, last_update_date, last_updated_by)
+        VALUES (
+          'EBS_MCP', l_batch, :org_id, 'PURCHASE',
+          'INCOMPLETE', :preparer_id, :requestor_id,
+          'VENDOR', 'EXPENSE', :item_id, :item_description,
+          :category_id, :quantity, :unit_price, :uom, :need_by_date,
+          :dest_org_id, :deliver_to_location_id, :charge_account_id,
+          SYSDATE, fnd_global.user_id, SYSDATE, fnd_global.user_id);
+        :batch_id := l_batch;
+        fnd_request.set_org_id(:org_id);   -- REQIMPORT is single-OU: skips rows without this
+        :request_id := fnd_request.submit_request(
+                         application => 'PO',
+                         program     => 'REQIMPORT',
+                         description => 'EBS MCP requisition',
+                         start_time  => NULL,
+                         sub_request => FALSE,
+                         argument1   => 'EBS_MCP',
+                         argument2   => TO_CHAR(l_batch),
+                         argument3   => 'ALL',
+                         argument4   => NULL,
+                         argument5   => 'N',
+                         argument6   => :initiate_approval);
+      END;
+
+  fnd_user_add_responsibility:
+    description: Assign a responsibility to an EBS user (FND_USER_PKG.ADDRESP).
+    rollback_safe: true
+    params:
+      user_name: {type: str, required: true}
+      resp_app: {type: str, required: true, description: "Application short name of the responsibility, e.g. PO"}
+      resp_key: {type: str, required: true, description: "FND_RESPONSIBILITY.RESPONSIBILITY_KEY"}
+      security_group: {type: str, default: STANDARD}
+      description: {type: str}
+      start_date: {type: date, required: true}
+      end_date: {type: date}
+    outputs: {}
+    plsql: |
+      BEGIN
+        fnd_user_pkg.addresp(
+          username       => UPPER(:user_name),
+          resp_app       => :resp_app,
+          resp_key       => :resp_key,
+          security_group => :security_group,
+          description    => :description,
+          start_date     => :start_date,
+          end_date       => :end_date);
+      END;
+
+  fnd_responsibility_copy:
+    description: >
+      Create a new responsibility as a copy of an existing one (same application,
+      menu, data group, request group), optionally copying its menu/function
+      exclusions and responsibility-level profile values, and optionally
+      assigning it to a user. Uses FND_RESPONSIBILITY_PKG.INSERT_ROW,
+      FND_PROFILE.SAVE and FND_USER_PKG.ADDRESP; nothing commits internally.
+    rollback_safe: true
+    params:
+      source_resp_key: {type: str, required: true, description: "RESPONSIBILITY_KEY of the responsibility to copy"}
+      new_resp_name: {type: str, required: true, description: "Name users see, e.g. AH Inventory"}
+      new_resp_key: {type: str, required: true, description: "Unique key, e.g. AH_INVENTORY"}
+      new_description: {type: str}
+      start_date: {type: date, required: true}
+      copy_exclusions: {type: str, default: "Y", allowed: ["Y", "N"]}
+      copy_profiles: {type: str, default: "Y", allowed: ["Y", "N"]}
+      assign_to_user: {type: str, description: "FND user name to give the new responsibility (optional)"}
+    outputs:
+      responsibility_id: int
+      exclusions_copied: int
+      profiles_copied: int
+    success: {output: responsibility_id, not_in: [0, null]}
+    plsql: |
+      DECLARE
+        src     fnd_responsibility_vl%ROWTYPE;
+        l_rowid VARCHAR2(64);
+        l_id    NUMBER;
+        l_dup   NUMBER;
+        l_prof  NUMBER := 0;
+        l_app   fnd_application.application_short_name%TYPE;
+      BEGIN
+        SELECT * INTO src FROM fnd_responsibility_vl
+         WHERE responsibility_key = UPPER(:source_resp_key);
+        SELECT COUNT(*) INTO l_dup FROM fnd_responsibility_vl
+         WHERE (responsibility_key = UPPER(:new_resp_key) AND application_id = src.application_id)
+            OR UPPER(responsibility_name) = UPPER(:new_resp_name);
+        IF l_dup > 0 THEN
+          raise_application_error(-20001, 'A responsibility with that name or key already exists');
+        END IF;
+        SELECT fnd_responsibility_s.NEXTVAL INTO l_id FROM dual;
+        fnd_responsibility_pkg.insert_row(
+          x_rowid                     => l_rowid,
+          x_responsibility_id         => l_id,
+          x_application_id            => src.application_id,
+          x_web_host_name             => src.web_host_name,
+          x_web_agent_name            => src.web_agent_name,
+          x_data_group_application_id => src.data_group_application_id,
+          x_data_group_id             => src.data_group_id,
+          x_menu_id                   => src.menu_id,
+          x_start_date                => :start_date,
+          x_end_date                  => NULL,
+          x_group_application_id      => src.group_application_id,
+          x_request_group_id          => src.request_group_id,
+          x_version                   => src.version,
+          x_responsibility_key        => UPPER(:new_resp_key),
+          x_responsibility_name       => :new_resp_name,
+          x_description               => NVL(:new_description, src.description),
+          x_creation_date             => SYSDATE,
+          x_created_by                => fnd_global.user_id,
+          x_last_update_date          => SYSDATE,
+          x_last_updated_by           => fnd_global.user_id,
+          x_last_update_login         => fnd_global.login_id);
+        :responsibility_id := l_id;
+        :exclusions_copied := 0;
+        IF :copy_exclusions = 'Y' THEN
+          INSERT INTO fnd_resp_functions (
+            application_id, responsibility_id, action_id, rule_type,
+            creation_date, created_by, last_update_date, last_updated_by, last_update_login)
+          SELECT application_id, l_id, action_id, rule_type,
+                 SYSDATE, fnd_global.user_id, SYSDATE, fnd_global.user_id, fnd_global.login_id
+            FROM fnd_resp_functions
+           WHERE responsibility_id = src.responsibility_id
+             AND application_id = src.application_id;
+          :exclusions_copied := SQL%ROWCOUNT;
+        END IF;
+        IF :copy_profiles = 'Y' THEN
+          FOR p IN (SELECT o.profile_option_name, v.profile_option_value
+                      FROM fnd_profile_option_values v
+                      JOIN fnd_profile_options o
+                        ON o.profile_option_id = v.profile_option_id
+                       AND o.application_id = v.application_id
+                     WHERE v.level_id = 10003
+                       AND v.level_value = src.responsibility_id
+                       AND v.level_value_application_id = src.application_id) LOOP
+            IF fnd_profile.save(p.profile_option_name, p.profile_option_value,
+                                'RESP', l_id, src.application_id) THEN
+              l_prof := l_prof + 1;
+            END IF;
+          END LOOP;
+        END IF;
+        :profiles_copied := l_prof;
+        IF :assign_to_user IS NOT NULL THEN
+          SELECT application_short_name INTO l_app FROM fnd_application
+           WHERE application_id = src.application_id;
+          fnd_user_pkg.addresp(
+            username       => UPPER(:assign_to_user),
+            resp_app       => l_app,
+            resp_key       => UPPER(:new_resp_key),
+            security_group => 'STANDARD',
+            description    => NULL,
+            start_date     => :start_date,
+            end_date       => NULL);
+        END IF;
+      END;
+
+  fnd_user_set_end_date:
+    description: End-date (or re-open with end_date omitted) an EBS user via FND_USER_PKG.UPDATEUSER.
+    rollback_safe: true
+    params:
+      user_name: {type: str, required: true}
+      end_date: {type: date, description: "Leave empty to clear the end date"}
+    outputs: {}
+    plsql: |
+      BEGIN
+        fnd_user_pkg.updateuser(
+          x_user_name => UPPER(:user_name),
+          x_owner     => 'CUST',
+          x_end_date  => NVL(:end_date, fnd_user_pkg.null_date));
+      END;
+
+  fnd_profile_save:
+    description: Set a profile option value at site/application/responsibility/user level (FND_PROFILE.SAVE).
+    rollback_safe: true
+    params:
+      profile_name: {type: str, required: true, description: "FND_PROFILE_OPTIONS.PROFILE_OPTION_NAME, e.g. ORG_ID"}
+      value: {type: str, description: "Internal value; empty to remove"}
+      level_name: {type: str, required: true, allowed: [SITE, APPL, RESP, USER]}
+      level_value: {type: str, description: "user_id / responsibility_id / application_id; empty for SITE"}
+      level_value_app_id: {type: str, description: "Application id of the responsibility for RESP level"}
+    outputs:
+      ok: str
+    success: {output: ok, in: ["Y"]}
+    plsql: |
+      DECLARE
+        l BOOLEAN;
+      BEGIN
+        l := fnd_profile.save(
+               x_name               => UPPER(:profile_name),
+               x_value              => :value,
+               x_level_name         => :level_name,
+               x_level_value        => :level_value,
+               x_level_value_app_id => :level_value_app_id);
+        :ok := CASE WHEN l THEN 'Y' ELSE 'N' END;
+      END;

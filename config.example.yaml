@@ -1,0 +1,51 @@
+# ebs-query-mcp configuration. Easiest: run `uv run ebs-query-mcp-setup`,
+# which writes this file for you. By hand: copy to ~/.ebs-query/config.yaml
+# (or point EBS_MCP_CONFIG at it). Passwords live in the .env next to it.
+
+default_instance: UAT
+
+instances:
+  UAT:
+    description: EBS 12.2 UAT
+    environment: test                 # "production" is flagged on every action preview
+    dsn: "ebsuatdb.example.com:1521/EBSUAT"   # host:port/service_name
+    read_user: XX_MCP_RO
+    read_password_env: EBS_UAT_READ_PASSWORD
+    current_schema: APPS
+    default_org_id: 204               # optional MOAC context for org-striped views
+    # thick_mode_lib_dir: "C:\\oracle\\instantclient_19_24"   # 11gR2 DB / 10G verifiers
+    actions:
+      enabled: true
+      db_user: APPS
+      db_password_env: EBS_UAT_APPS_PASSWORD
+      apps_user: JDOE             # FND_USER.USER_NAME the actions run as
+      default_responsibility: PURCHASING_SUPER_USER   # responsibility_key
+      allow_user_override: false
+      allow_raw_plsql: false
+      # registry_paths: ["~/.ebs-query/my_actions.yaml"]
+      token_ttl_minutes: 15
+
+  PROD:
+    description: EBS 12.2 Production (read-only)
+    environment: production           # actions refused here unless allow_on_production: true
+    dsn: "ebsproddb.example.com:1521/EBSPROD"
+    read_user: XX_MCP_RO
+    read_password_env: EBS_PROD_READ_PASSWORD
+    actions:
+      enabled: false
+
+limits:
+  max_rows: 500
+  hard_max_rows: 5000
+  query_timeout_seconds: 60
+
+security:
+  # Tables refused for ad-hoc SQL (LIKE patterns). Replaces the default list.
+  denied_table_patterns: [FND_ORACLE_USERID, "FND_VAULT%", "SYS.%", DBA_USERS, "USER$"]
+  # Columns masked as *** in results (LIKE patterns).
+  redact_columns: ["%PASSWORD%", "ENCRYPTED_%", "BANK_ACCOUNT_NUM%", "IBAN%", NATIONAL_IDENTIFIER, "CARD_NUMBER%", CCNUMBER]
+
+audit:
+  enabled: true
+  path: ~/.ebs-query/audit.jsonl
+  log_row_data: false

@@ -1,0 +1,36 @@
+[project]
+name = "ebs-query-mcp"
+version = "0.2.0"
+description = "MCP server for querying and acting on Oracle E-Business Suite (R12) through a direct database connection"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "mcp>=2.0.0",
+    "pydantic>=2.7",
+    "oracledb>=2.4",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+ebs-query-mcp = "ebs_query_mcp.server:main"
+ebs-query-mcp-setup = "ebs_query_mcp.setup_wizard:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ebs_query_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "integration: live EBS tests (require EBS_LIVE=1)",
+]
